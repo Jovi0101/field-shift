@@ -3,6 +3,8 @@
 
 export type SoilType = "clay" | "sandy" | "loam" | "silt";
 
+export type CropId = "soybean" | "corn" | "wheat" | "oats" | "bean";
+
 export interface FarmCreate {
   name: string;
   latitude: number;
@@ -10,7 +12,7 @@ export interface FarmCreate {
   area_hectares: number;
   soil_type: SoilType;
   irrigation: boolean;
-  previous_crops: string[];
+  crop_id: CropId;
 }
 
 export interface Farm extends FarmCreate {
@@ -33,40 +35,93 @@ export interface ClimateResponse {
   is_mock: boolean;
 }
 
-export interface Priorities {
-  soil_health: number;
-  water_efficiency: number;
-  climate_resilience: number;
-  diversification: number;
+export interface Planting {
+  crop_id: string;
+  start: string;
+  end: string;
+  wheat_rs_rainfed: boolean;
+}
+
+export interface RotationPlan {
+  name: string;
+  plantings: Planting[];
 }
 
 export interface RotationAnalyzeRequest {
   farm_id: string;
-  priorities: Priorities;
+  plans: RotationPlan[];
 }
 
-export interface Recommendation {
-  strategy: string;
-  score: number;
-  crops: string[];
-  criteria: Record<string, number>;
-  benefits: string[];
-  risks: string[];
-  rationale: string[];
+export interface HistoricalSample {
+  start: string;
+  end: string;
+  rainfall_mm: number;
+  longest_dry_streak_days: number;
+  cold_days: number;
+  hottest_day_c: number;
+  wettest_5_days_mm: number | null;
+  maturity_rainfall_mm: number | null;
+}
+
+export interface CropReplay {
+  planting: Planting;
+  family: string;
+  historical_samples: HistoricalSample[];
 }
 
 export interface RotationAnalyzeResponse {
   farm_id: string;
-  recommendations: Recommendation[];
-  is_mock: boolean;
+  source: string;
+  source_url: string;
+  candidate_start_years: number[];
+  plans: Array<{
+    name: string;
+    same_family_transitions: number;
+    crops: CropReplay[];
+  }>;
 }
 
+
 export interface Crop {
-  id: string;
+  id: CropId;
   name: string;
+  scientific_name: string;
   family: string;
-  season: string;
-  nitrogen_fixing: boolean;
-  water_demand: string;
-  temperature_range_c: [number, number];
+}
+
+export interface SeasonalResponse {
+  source: "Open-Meteo";
+  model: "ECMWF SEAS5";
+  approximate_resolution_km: number;
+  fetched_at: string;
+  months: Array<{
+    month: string;
+    precipitation_mm: number | null;
+    precipitation_anomaly_mm: number | null;
+    temperature_anomaly_c: number | null;
+  }>;
+}
+
+export interface Municipality {
+  code: number;
+  name: string;
+}
+
+export interface AnnualCropProduction {
+  year: number;
+  yield_kg_ha: number | null;
+  production_t: number | null;
+}
+
+export interface MunicipalProduction {
+  municipality: Municipality;
+  crops: Array<{ crop_id: CropId; years: AnnualCropProduction[] }>;
+}
+
+export interface StateForecast {
+  crop_id: CropId;
+  product: string;
+  reference: string;
+  harvest_year: number;
+  yield_kg_ha: number;
 }

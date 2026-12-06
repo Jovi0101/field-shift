@@ -35,3 +35,22 @@ def fetch_monthly_point(latitude: float, longitude: float, start_year: int, end_
     except httpx.HTTPError as exc:
         raise NasaPowerError(f"NASA POWER request failed: {exc}") from exc
     return response.json()
+
+
+def fetch_daily_point(latitude: float, longitude: float, start_year: int, end_year: int) -> dict:
+    """Daily regional rainfall and 2 m temperature extremes, NASA POWER AG."""
+    try:
+        response = httpx.get(
+            f"{settings.nasa_power_base_url}/temporal/daily/point",
+            params={
+                "parameters": "PRECTOTCORR,T2M_MIN,T2M_MAX",
+                "community": "AG", "latitude": latitude, "longitude": longitude,
+                "start": f"{start_year}0101", "end": f"{end_year}1231",
+                "format": "JSON", "time-standard": "LST",
+            },
+            timeout=25,
+        )
+        response.raise_for_status()
+        return response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise NasaPowerError("NASA POWER daily request failed.") from exc

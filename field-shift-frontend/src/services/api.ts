@@ -3,8 +3,12 @@ import type {
   Crop,
   Farm,
   FarmCreate,
+  Municipality,
+  MunicipalProduction,
   RotationAnalyzeRequest,
   RotationAnalyzeResponse,
+  SeasonalResponse,
+  StateForecast,
 } from "../types/api";
 
 const BASE = "/api/v1";
@@ -25,6 +29,8 @@ export const api = {
   createFarm: (data: FarmCreate) =>
     request<Farm>("/farms", { method: "POST", body: JSON.stringify(data) }),
 
+  listFarms: () => request<Farm[]>("/farms"),
+
   getFarm: (id: string) => request<Farm>(`/farms/${encodeURIComponent(id)}`),
 
   getClimate: (latitude: number, longitude: number) =>
@@ -32,7 +38,22 @@ export const api = {
       `/environment/climate?latitude=${latitude}&longitude=${longitude}`,
     ),
 
+  getCurrentClimate: (latitude: number, longitude: number) =>
+    request<ClimateResponse>("/environment/current?latitude=" + latitude + "&longitude=" + longitude),
+
+  getSeasonal: (latitude: number, longitude: number, signal: AbortSignal) =>
+    request<SeasonalResponse>(
+      `/environment/seasonal?latitude=${latitude}&longitude=${longitude}`,
+      { signal },
+    ),
+
   getCrops: () => request<Crop[]>("/crops"),
+  getMunicipalities: (uf: string, signal: AbortSignal) =>
+    request<Municipality[]>("/producao/municipios?uf=" + encodeURIComponent(uf), { signal }),
+  getStateForecast: (uf: string, signal: AbortSignal) =>
+    request<StateForecast[]>("/producao/prognostico?uf=" + encodeURIComponent(uf), { signal }),
+  getMunicipalProduction: (code: number, signal: AbortSignal) =>
+    request<MunicipalProduction>("/producao/municipios/" + code, { signal }),
 
   analyzeRotation: (data: RotationAnalyzeRequest) =>
     request<RotationAnalyzeResponse>("/rotation/analyze", {

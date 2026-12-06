@@ -3,6 +3,8 @@ from enum import Enum
 
 from pydantic import BaseModel, Field
 
+from app.schemas.crop import CropId
+
 
 class SoilType(str, Enum):
     clay = "clay"
@@ -18,7 +20,7 @@ class FarmCreate(BaseModel):
     area_hectares: float = Field(gt=0, examples=[120])
     soil_type: SoilType = Field(examples=["clay"])
     irrigation: bool = False
-    previous_crops: list[str] = Field(default_factory=list, examples=[["soybean", "corn"]])
+    crop_id: CropId = Field(examples=["soybean"])
 
 
 class FarmRead(FarmCreate):

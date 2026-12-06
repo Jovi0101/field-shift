@@ -1,128 +1,95 @@
-"""O clima do local (NASA POWER) precisa mudar as notas do motor de rotação.
+from datetime import date, timedelta
 
-Nenhum teste chama a internet: climate_service.get_climate é substituído via monkeypatch.
-"""
 import pytest
-from fastapi.testclient import TestClient
 
 from app.integrations.nasa.power_client import NasaPowerError
-from app.schemas.climate import ClimateResponse, Location, MonthlyClimate
-from app.services import climate_service
-from main import app
+from app.schemas.farm import FarmRead
+from app.schemas.rotation import Planting, RotationPlan
+from app.services import rotation_service as service
 
-client = TestClient(app)
-
-
-def _seasonal(summer: tuple[float, float], winter: tuple[float, float]) -> dict:
-    """Monta 12 meses (hemisfério sul): out-mar = verão, abr-set = inverno. Tuplas = (°C, mm/dia)."""
-    monthly = [
-        MonthlyClimate(month=f"2024-{m:02d}", temperature_c=t, precipitation_mm_day=p)
-        for m in range(1, 13)
-        for t, p in [summer if m in (10, 11, 12, 1, 2, 3) else winter]
-    ]
-    return {
-        "temperature_avg_c": round(sum(m.temperature_c for m in monthly) / 12, 2),
-        "precipitation_avg_mm_day": round(sum(m.precipitation_mm_day for m in monthly) / 12, 2),
-        "monthly": monthly,
-    }
+BASE = date(2024, 9, 1)
+FARM = FarmRead(id="test", name="Test", latitude=-29.72, longitude=-52.43, soil_type="clay", area_hectares=10, crop_id="wheat")
 
 
-# Valores aproximados: Santa Maria/RS (úmido, ameno) e sertão nordestino (seco, quente).
-SUBTROPICAL = _seasonal(summer=(23.6, 4.8), winter=(15.0, 4.4))  # média 19.3 °C, 4.6 mm/dia
-SEMIARID = _seasonal(summer=(27.0, 1.6), winter=(25.5, 0.8))
-
-PRIORITIES = {"soil_health": 25, "water_efficiency": 25, "climate_resilience": 25, "diversification": 25}
+def crop(start="2026-09-01", end="2026-09-30", crop_id="wheat", wheat=True):
+    return Planting(crop_id=crop_id, start=start, end=end, wheat_rs_rainfed=wheat)
 
 
-def _farm(latitude: float, longitude: float) -> dict:
-    return {
-        "name": "Farm Clima",
-        "latitude": latitude,
-        "longitude": longitude,
-        "area_hectares": 50,
-        "soil_type": "clay",
-        "irrigation": False,
-        "previous_crops": ["soybean"],
-    }
+def weather(series, start=BASE):
+    return {start + timedelta(days=i): service.Weather(mm, -1 if i == 4 else 3, 20+i)
+            for i, mm in enumerate(series)}
 
 
-def _fake_climate(by_latitude: dict[float, dict], is_mock: bool = False):
-    def get_climate(latitude: float, longitude: float) -> ClimateResponse:
-        return ClimateResponse(
-            location=Location(latitude=latitude, longitude=longitude),
-            period="2020-2024",
-            is_mock=is_mock,
-            **by_latitude[latitude],
-        )
-
-    return get_climate
+def test_same_total_different_maturity_risk():
+    a = service._replay(crop(), -2, weather([0]*10 + [9.5]*20))
+    b = service._replay(crop(), -2, weather([10]*10 + [4.5]*20))
+    assert a.rainfall_mm == b.rainfall_mm == 190
+    assert (a.maturity_rainfall_mm, b.maturity_rainfall_mm) == (190, 90)
+    assert (a.longest_dry_streak_days, b.longest_dry_streak_days) == (10, 0)
+    assert a.cold_days == b.cold_days == 1
+    assert a.hottest_day_c == 49
 
 
-def _analyze(latitude: float, longitude: float) -> dict:
-    farm_id = client.post("/api/v1/farms", json=_farm(latitude, longitude)).json()["id"]
-    res = client.post("/api/v1/rotation/analyze", json={"farm_id": farm_id, "priorities": PRIORITIES})
-    assert res.status_code == 200
-    return res.json()
+def test_missing_day_does_not_count_as_dry_or_zero():
+    daily = weather([3]*30)
+    del daily[BASE + timedelta(days=8)]
+    assert service._replay(crop(), -2, daily) is None
 
 
-def _criteria_by_strategy(body: dict) -> dict[str, dict[str, int]]:
-    return {rec["strategy"]: rec["criteria"] for rec in body["recommendations"]}
+def test_rolling_window_not_available_for_four_days():
+    test = crop(end="2026-09-04", crop_id="bean", wheat=False)
+    row = service._replay(test, -2, weather([0, 0.99, 1, 0]))
+    assert row.rainfall_mm == 1.99
+    assert row.longest_dry_streak_days == 2
+    assert row.wettest_5_days_mm is None
+    assert row.maturity_rainfall_mm is None
 
 
-def test_different_climates_change_water_and_climate_scores(monkeypatch):
-    monkeypatch.setattr(climate_service, "get_climate", _fake_climate({-29.7: SUBTROPICAL, -9.4: SEMIARID}))
-
-    wet = _analyze(-29.7, -52.4)
-    dry = _analyze(-9.4, -40.5)
-    wet_criteria, dry_criteria = _criteria_by_strategy(wet), _criteria_by_strategy(dry)
-
-    for strategy, wet_scores in wet_criteria.items():
-        dry_scores = dry_criteria[strategy]
-        # Menos chuva e mais calor => notas menores; os demais critérios não dependem do clima.
-        assert dry_scores["water_efficiency"] < wet_scores["water_efficiency"], strategy
-        assert dry_scores["climate_resilience"] < wet_scores["climate_resilience"], strategy
-        assert dry_scores["soil_health"] == wet_scores["soil_health"]
-        assert dry_scores["diversification"] == wet_scores["diversification"]
-
-    assert wet["is_mock"] is False and dry["is_mock"] is False
-    rationale = " ".join(wet["recommendations"][0]["rationale"])
-    assert "1679 mm/year" in rationale  # 4.6 mm/day x 365
-    assert "19.3 °C" in rationale
-    assert "summer 23.6 °C" in rationale and "winter 15.0 °C" in rationale
+@pytest.mark.parametrize("crop_id", ["soybean", "corn", "wheat", "oats", "bean"])
+def test_every_catalog_crop_compares_the_actual_window(crop_id):
+    p = crop(crop_id=crop_id, wheat=False)
+    result = service._replay(p, -2, weather([2]*30))
+    assert (result.start, result.end, result.rainfall_mm) == (BASE, date(2024, 9, 30), 60)
 
 
-def test_without_monthly_data_uses_annual_average(monkeypatch):
-    annual_only = {"temperature_avg_c": 26.0, "precipitation_avg_mm_day": 1.0}
-    monkeypatch.setattr(climate_service, "get_climate", _fake_climate({-9.4: annual_only}))
-    rationale = " ".join(_analyze(-9.4, -40.5)["recommendations"][0]["rationale"])
-    assert "summer 26.0 °C and 1.00 mm/day" in rationale
+def test_cross_year_dates_are_preserved():
+    planting = crop("2026-12-31", "2027-01-02", "corn", False)
+    result = service._replay(planting, -2, weather([1]*3, date(2024, 12, 31)))
+    assert (result.start, result.end) == (date(2024, 12, 31), date(2025, 1, 2))
 
 
-def test_semiarid_reports_water_deficit_risk(monkeypatch):
-    monkeypatch.setattr(climate_service, "get_climate", _fake_climate({-9.4: SEMIARID}))
-    body = _analyze(-9.4, -40.5)
-    risks = " ".join(r for rec in body["recommendations"] for r in rec["risks"])
-    assert "below the minimum water demand" in risks
+def test_february_29_without_calendar_analogue():
+    planting = crop("2028-02-29", "2028-03-03", "bean", False)
+    assert service._replay(planting, -1, {}) is None
 
 
-def test_nasa_failure_falls_back_to_base_scores(monkeypatch):
-    def broken(latitude: float, longitude: float) -> ClimateResponse:
-        raise NasaPowerError("NASA POWER request failed: timeout")
-
-    monkeypatch.setattr(climate_service, "get_climate", broken)
-    body = _analyze(-29.7, -52.4)
-
-    criteria = _criteria_by_strategy(body)
-    # Notas base da estratégia + ajustes de solo argiloso sem irrigação (milho: -5 de água).
-    assert criteria["Winter cover"]["water_efficiency"] == 65
-    assert criteria["Winter cover"]["climate_resilience"] == 84
-    assert criteria["Wheat income"]["water_efficiency"] == 78
-    assert criteria["Wheat income"]["climate_resilience"] == 73
-    for rec in body["recommendations"]:
-        assert any("currently unavailable" in line for line in rec["rationale"])
+def test_sources_without_valid_data_do_not_return_a_recommendation(monkeypatch):
+    monkeypatch.setattr(service, "fetch_daily_point", lambda *args: {"properties": {"parameter": {
+        "PRECTOTCORR":{"20250101": 0}, "T2M_MIN":{"20250101": -999}, "T2M_MAX":{"20250101": 20}
+    }}})
+    service._get_daily.cache_clear()
+    with pytest.raises(NasaPowerError, match="no valid daily records"):
+        service._get_daily(1, 1, 2025, 2025, 1)
 
 
-@pytest.mark.parametrize("is_mock", [True, False])
-def test_rotation_is_mock_follows_climate(monkeypatch, is_mock):
-    monkeypatch.setattr(climate_service, "get_climate", _fake_climate({-29.7: SUBTROPICAL}, is_mock=is_mock))
-    assert _analyze(-29.7, -52.4)["is_mock"] is is_mock
+def test_one_series_for_multiple_plans_and_shared_years(monkeypatch):
+    recorded = []
+    def load(*args):
+        recorded.append(args)
+        return {date(2024, 9, 1): service.Weather(0, 5, 20), date(2024, 10, 2): service.Weather(5, 10, 30)}
+    monkeypatch.setattr(service, "_get_daily", load)
+    plan = RotationPlan(name="Plan", plantings=[
+        crop("2027-09-01", "2027-09-01", "bean", False),
+        crop("2027-10-02", "2027-10-02", "soybean", False)
+    ])
+    response = service.analyze(FARM, [plan, plan], date(2026, 12, 6))
+    assert len(recorded) == 1 and recorded[0][2:4] == (2016, 2025)
+    assert response.candidate_start_years == list(range(2016, 2026))
+    assert response.plans[0].same_family_transitions == 1
+    assert response.plans[0].crops[0].historical_samples[0].rainfall_mm == 0
+
+
+def test_rainfed_wheat_rule_not_used_for_irrigated_site():
+    plan = RotationPlan(name="Plan", plantings=[crop(), crop("2026-10-01", "2026-10-02", "corn", False)])
+    with pytest.raises(ValueError, match="irrigated"):
+        service.analyze(FARM.model_copy(update={"irrigation": True}), [plan])

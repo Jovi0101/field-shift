@@ -37,7 +37,6 @@ def _nasa_payload(
 
 @pytest.fixture(autouse=True)
 def real_mode(monkeypatch):
-    monkeypatch.setattr(climate_service.settings, "use_mock_climate", False)
     monkeypatch.setattr(climate_service, "_climate_period", lambda: (2021, 2025))
     climate_service._get_real_climate.cache_clear()
     yield
@@ -117,11 +116,3 @@ def test_retries_only_once(calls):
     res = client.get(CLIMATE_URL, params=PARAMS)
     assert res.status_code == 502
     assert calls.recorded == [(2021, 2025), (2020, 2024)]
-
-
-def test_mock_mode_uses_dynamic_period(monkeypatch):
-    monkeypatch.setattr(climate_service.settings, "use_mock_climate", True)
-    body = client.get(CLIMATE_URL, params=PARAMS).json()
-    assert body["is_mock"] is True
-    assert body["period"] == "2021-2025"
-    assert body["monthly"][0]["month"] == "2025-01"

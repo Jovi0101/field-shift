@@ -1,46 +1,69 @@
-"""Serviço climático — dono: Integrante 01.
-
-Busca dados mensais reais na NASA POWER (últimos 5 anos completos) e converte para o contrato.
-Com USE_MOCK_CLIMATE=true devolve dados fixos (útil sem internet).
-"""
+"""Histórico mensal da NASA POWER, sem dados de demonstração."""
+from calendar import monthrange
 from datetime import date
 from functools import lru_cache
+from math import isfinite
 
-from app.core.config import settings
 from app.integrations.nasa.power_client import NasaPowerError, fetch_monthly_point
 from app.schemas.climate import ClimateResponse, Location, MonthlyClimate
 
 PERIOD_YEARS = 5
-# END_YEAR só vale se tiver os 12 meses: ano incompleto distorce a média (ex.: falta o verão).
+# END_YEAR só vale se tiver os 12 meses: ano incompleto distorce a média.
 REQUIRED_END_YEAR_MONTHS = 12
 MISSING = -999.0  # fill_value da NASA POWER
 
 
-def _climate_period(today: date | None = None) -> tuple[int, int]:
-    """(START_YEAR, END_YEAR): END_YEAR = ano atual - 1 (último ano completo), 5 anos no total.
+class NoClosedClimateMonth(Exception):
+    """Não há mês fechado do ano corrente em janeiro."""
 
-    Os testes substituem esta função para controlar a data.
-    """
+
+def _climate_period(today: date | None = None) -> tuple[int, int]:
+    """Últimos cinco anos completos."""
     end_year = (today or date.today()).year - 1
     return end_year - (PERIOD_YEARS - 1), end_year
 
 
+def _today() -> date:
+    return date.today()
+
+
+def get_current_climate(latitude: float, longitude: float) -> ClimateResponse:
+    today = _today()
+    if today.month == 1:
+        raise NoClosedClimateMonth("Ainda não há meses completos no ano atual.")
+    # NASA pode publicar meses passados com atraso; renova a consulta a cada dia.
+    return _get_current_climate(round(latitude, 3), round(longitude, 3), today)
+
+
+@lru_cache(maxsize=256)
+def _get_current_climate(latitude: float, longitude: float, today: date) -> ClimateResponse:
+    raw = _fetch_months(latitude, longitude, today.year, today.year)
+    return _normalize(
+        raw, latitude, longitude, today.year, today.year, last_month=today.month - 1
+    )
+
+
 def get_climate(latitude: float, longitude: float) -> ClimateResponse:
     start_year, end_year = _climate_period()
-    if settings.use_mock_climate:
-        return _mock_climate(latitude, longitude, start_year, end_year)
     # A grade da NASA POWER tem ~0.5°; arredondar evita chamadas repetidas para o mesmo ponto.
     lat, lon = round(latitude, 3), round(longitude, 3)
     try:
         return _get_real_climate(lat, lon, start_year, end_year)
     except NasaPowerError:
-        # END_YEAR pode ainda não estar completo (a NASA devolve -999): recua o período 1 ano, uma única vez.
+        # Recua o período histórico uma vez. O ano corrente nunca usa esse fallback.
         return _get_real_climate(lat, lon, start_year - 1, end_year - 1)
+
+
+def _fetch_months(latitude: float, longitude: float, start_year: int, end_year: int) -> dict:
+    try:
+        return fetch_monthly_point(latitude, longitude, start_year, end_year)
+    except ValueError as exc:
+        raise NasaPowerError("A NASA POWER retornou uma resposta inválida.") from exc
 
 
 @lru_cache(maxsize=256)
 def _get_real_climate(latitude: float, longitude: float, start_year: int, end_year: int) -> ClimateResponse:
-    raw = fetch_monthly_point(latitude, longitude, start_year, end_year)
+    raw = _fetch_months(latitude, longitude, start_year, end_year)
     climate = _normalize(raw, latitude, longitude, start_year, end_year)
     end_year_months = sum(1 for m in climate.monthly if m.month.startswith(f"{end_year}-"))
     if end_year_months < REQUIRED_END_YEAR_MONTHS:
@@ -50,53 +73,57 @@ def _get_real_climate(latitude: float, longitude: float, start_year: int, end_ye
     return climate
 
 
-def _normalize(raw: dict, latitude: float, longitude: float, start_year: int, end_year: int) -> ClimateResponse:
-    """Converte o JSON da NASA para o contrato.
-
-    O endpoint mensal devolve chaves YYYYMM e também YYYY13 (média anual) — essas são ignoradas.
-    """
-    try:
-        params = raw["properties"]["parameter"]
-        temps: dict[str, float] = params["T2M"]
-        precs: dict[str, float] = params["PRECTOTCORR"]
-    except (KeyError, TypeError) as exc:
-        messages = raw.get("messages") if isinstance(raw, dict) else None
-        raise NasaPowerError(f"Unexpected NASA POWER response (missing {exc}); messages={messages}") from exc
-
-    monthly: list[MonthlyClimate] = []
-    for key in sorted(temps):
-        if len(key) != 6 or key.endswith("13"):
-            continue
-        t, p = temps[key], precs.get(key, MISSING)
-        if t is None or p is None or t == MISSING or p == MISSING:
-            continue
-        monthly.append(MonthlyClimate(month=f"{key[:4]}-{key[4:]}", temperature_c=t, precipitation_mm_day=p))
-
-    if not monthly:
-        raise NasaPowerError("NASA POWER returned no valid monthly data for this location")
-
-    n = len(monthly)
-    return ClimateResponse(
-        location=Location(latitude=latitude, longitude=longitude),
-        period=f"{start_year}-{end_year}",
-        temperature_avg_c=round(sum(m.temperature_c for m in monthly) / n, 2),
-        precipitation_avg_mm_day=round(sum(m.precipitation_mm_day for m in monthly) / n, 2),
-        monthly=monthly,
+def _is_valid_number(value: object, fill: float) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and isfinite(value)
+        and value != MISSING
+        and value != fill
     )
 
 
-def _mock_climate(latitude: float, longitude: float, start_year: int, end_year: int) -> ClimateResponse:
-    temps = [25.1, 24.8, 23.2, 20.0, 16.9, 14.3, 13.8, 15.4, 16.9, 19.6, 21.9, 24.1]
-    precs = [4.6, 4.9, 4.1, 4.8, 4.4, 4.7, 5.0, 4.2, 5.1, 6.0, 4.3, 4.5]
-    monthly = [
-        MonthlyClimate(month=f"{end_year}-{i + 1:02d}", temperature_c=t, precipitation_mm_day=p)
-        for i, (t, p) in enumerate(zip(temps, precs))
-    ]
+def _normalize(
+    raw: dict, latitude: float, longitude: float, start_year: int, end_year: int, *, last_month: int = 12
+) -> ClimateResponse:
+    """Converte chaves YYYYMM válidas, ignorando YYYY13, faltas e meses ainda abertos."""
+    try:
+        params = raw["properties"]["parameter"]
+        temps, precs = params["T2M"], params["PRECTOTCORR"]
+        if not isinstance(temps, dict) or not isinstance(precs, dict):
+            raise TypeError("invalid monthly series")
+    except (KeyError, TypeError) as exc:
+        raise NasaPowerError("A NASA POWER não retornou as séries de temperatura e chuva.") from exc
+
+    header = raw.get("header")
+    fill = header.get("fill_value", MISSING) if isinstance(header, dict) else MISSING
+    if not isinstance(fill, (int, float)) or not isfinite(fill):
+        fill = MISSING
+
+    monthly: list[MonthlyClimate] = []
+    coverage_days: list[int] = []
+    for year in range(start_year, end_year + 1):
+        for month in range(1, (last_month if year == end_year else 12) + 1):
+            key = f"{year:04d}{month:02d}"
+            t, p = temps.get(key), precs.get(key)
+            if not _is_valid_number(t, fill) or not _is_valid_number(p, fill) or p < 0:
+                continue
+            monthly.append(MonthlyClimate(
+                month=f"{year:04d}-{month:02d}", temperature_c=t, precipitation_mm_day=p
+            ))
+            coverage_days.append(monthrange(year, month)[1])
+
+    if not monthly:
+        raise NasaPowerError("A NASA POWER ainda não tem dados mensais válidos para este local e período.")
+
+    current_year_only = start_year == end_year and last_month < 12
+    # O histórico mantém o cálculo anterior. No ano corrente, pondera pelo número de dias publicados.
+    weights = coverage_days if current_year_only else [1] * len(monthly)
+    count = sum(weights)
     return ClimateResponse(
         location=Location(latitude=latitude, longitude=longitude),
-        period=f"{start_year}-{end_year}",
-        temperature_avg_c=round(sum(temps) / 12, 2),
-        precipitation_avg_mm_day=round(sum(precs) / 12, 2),
+        period=str(end_year) if current_year_only else f"{start_year}-{end_year}",
+        temperature_avg_c=round(sum(m.temperature_c * w for m, w in zip(monthly, weights)) / count, 2),
+        precipitation_avg_mm_day=round(sum(m.precipitation_mm_day * w for m, w in zip(monthly, weights)) / count, 2),
         monthly=monthly,
-        is_mock=True,
     )

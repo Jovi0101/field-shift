@@ -8,7 +8,6 @@ export function ClimateSummary({ climate }: { climate: ClimateResponse }) {
           <p className="eyebrow">Site conditions</p>
           <h3>Climate {climate.period}</h3>
         </div>
-        {climate.is_mock && <span className="status-pill">Demo data</span>}
       </div>
       <div className="metric-grid">
         <div className="metric"><span>Average temperature</span><strong>{climate.temperature_avg_c}°C</strong></div>
